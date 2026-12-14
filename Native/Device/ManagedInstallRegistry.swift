@@ -21,8 +21,7 @@ public struct IDeviceManagedInstall: Codable, Equatable, Sendable {
         guard app.bundleIdentifier == bundleIdentifier,
               app.applicationIdentifier == applicationIdentifier else { return false }
         if let path = installationPath, !path.isEmpty {
-            return app.installationPath.map(IDeviceServerInstallObservation.canonical) ==
-                IDeviceServerInstallObservation.canonical(path)
+            return app.installationPath.map(IDeviceInstalledApp.canonical) == IDeviceInstalledApp.canonical(path)
         }
         guard let registrationDate else { return false }
         return app.registrationDate == registrationDate
@@ -60,22 +59,32 @@ public struct IDeviceServerInstallObservation: Codable, Equatable, Sendable {
     }
 
     public func sawNewCopy(path: String?, registrationDate: Date?, servedAt: Date, now: Date = Date()) -> Bool {
+        sawNewCopy(path: path, registrationDate: registrationDate, servedAt: servedAt, now: now,
+                   matchingSignedVersion: false)
+    }
+
+    fileprivate func matchesInstalledCopy(_ app: IDeviceInstalledApp, servedAt: Date, now: Date) -> Bool {
+        guard app.id == bundleIdentifier, app.applicationIdentifier == applicationIdentifier,
+              version == nil || app.version == version else { return false }
+        return sawNewCopy(path: app.installationPath, registrationDate: app.registrationDate,
+                          servedAt: servedAt, now: now, matchingSignedVersion: version?.isEmpty == false)
+    }
+
+    private func sawNewCopy(path: String?, registrationDate: Date?, servedAt: Date, now: Date,
+                            matchingSignedVersion: Bool) -> Bool {
         let deadline = servedAt.addingTimeInterval(3600)
         if let registrationDate, registrationDate > deadline { return false }
         if let registrationDate, registrationDate >= startedAt,
            previousRegistrationDate.map({ registrationDate > $0 }) ?? true { return true }
 
-        // Device dates can be unavailable or rounded. In that case a fresh
-        // bundle path also identifies a change, but only near the transfer.
-        guard now <= deadline, let path, !path.isEmpty else { return false }
+        // The local watcher only knows the path and date. A device lookup
+        // also checks the signed application identifier and exact IPA version,
+        // so it can verify a saved, baselined transfer after the app relaunches.
+        guard now <= deadline || matchingSignedVersion, let path, !path.isEmpty else { return false }
         if let registrationDate, registrationDate != previousRegistrationDate,
            registrationDate < startedAt.addingTimeInterval(-1) { return false }
-        if let previousPath { return Self.canonical(path) != Self.canonical(previousPath) }
+        if let previousPath { return IDeviceInstalledApp.canonical(path) != IDeviceInstalledApp.canonical(previousPath) }
         return wasAbsent
-    }
-
-    fileprivate static func canonical(_ path: String) -> String {
-        path.hasPrefix("/private/var/") ? String(path.dropFirst("/private".count)) : path
     }
 }
 
@@ -94,6 +103,14 @@ public final class IDeviceManagedInstallRegistry: @unchecked Sendable {
         let observation: IDeviceServerInstallObservation
         var servedAt: Date?
         var registeredCopy: RegisteredCopy? = nil
+
+        func matches(_ app: IDeviceInstalledApp, servedAt: Date, now: Date) -> Bool {
+            if let registeredCopy {
+                return app.applicationIdentifier == observation.applicationIdentifier &&
+                    (observation.version == nil || app.version == observation.version) && registeredCopy.matches(app)
+            }
+            return observation.matchesInstalledCopy(app, servedAt: servedAt, now: now)
+        }
     }
     private struct RegisteredCopy: Codable, Equatable {
         let path: String?
@@ -101,7 +118,7 @@ public final class IDeviceManagedInstallRegistry: @unchecked Sendable {
 
         func matches(_ app: IDeviceInstalledApp) -> Bool {
             if let path {
-                return app.installationPath.map(IDeviceServerInstallObservation.canonical) == path
+                return app.installationPath.map(IDeviceInstalledApp.canonical) == path
             }
             return date != nil && date == app.registrationDate
         }
@@ -181,7 +198,7 @@ public final class IDeviceManagedInstallRegistry: @unchecked Sendable {
                   transfers[index].registeredCopy == nil,
                   observation.sawNewCopy(path: path, registrationDate: registrationDate,
                       servedAt: servedAt, now: observedAt) else { return }
-            let path = path.flatMap { $0.isEmpty ? nil : IDeviceServerInstallObservation.canonical($0) }
+            let path = path.flatMap { $0.isEmpty ? nil : IDeviceInstalledApp.canonical($0) }
             transfers[index].registeredCopy = RegisteredCopy(path: path, date: registrationDate)
             contents.serverTransfers = transfers
         }
@@ -225,11 +242,7 @@ public final class IDeviceManagedInstallRegistry: @unchecked Sendable {
                     guard promoted[observation.bundleIdentifier] == nil else { return false }
                     guard let app = current[observation.bundleIdentifier],
                           app.removalRestriction(hostBundleIdentifier: hostBundleIdentifier) == nil,
-                          app.applicationIdentifier == observation.applicationIdentifier,
-                          observation.version == nil || app.version == observation.version,
-                          transfer.registeredCopy?.matches(app) ?? observation.sawNewCopy(
-                            path: app.installationPath, registrationDate: app.registrationDate,
-                            servedAt: servedAt, now: inventoryStartedAt) else { return true }
+                          transfer.matches(app, servedAt: servedAt, now: inventoryStartedAt) else { return true }
                     let path = app.installationPath.flatMap { $0.isEmpty ? nil : $0 }
                     guard path != nil || app.registrationDate != nil else { return true }
                     guard previous[app.id].map({ $0.installedAt < observation.startedAt }) ?? true else { return false }
@@ -310,7 +323,12 @@ public final class IDeviceManagedInstallRegistry: @unchecked Sendable {
         let result = update(&contents)
         if contents != original {
             do {
-                try JSONEncoder().encode(contents).write(to: fileURL, options: .atomic)
+                #if os(iOS)
+                let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+                #else
+                let options: Data.WritingOptions = .atomic
+                #endif
+                try JSONEncoder().encode(contents).write(to: fileURL, options: options)
             } catch {
                 throw IDeviceInstallSkip(reason: "Asign couldn't save its installed-app records: \(error.localizedDescription)")
             }

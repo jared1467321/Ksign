@@ -7,13 +7,19 @@ struct InstalledAppsView: View {
     @ObservedObject var model: InstalledAppsModel
     @ObservedObject private var blacklist = UninstallBlacklist.shared
     @State private var searchText = ""
+    @State private var showsOtherApps = false
     @State private var isEditing = false
     @State private var selectedIDs: Set<String> = []
     @State private var removal: DeviceUninstallSelection?
     @State private var confirmsRemoval = false
+    @State private var otherRemoval: DeviceUninstallSelection?
+
+    private var listedApps: [IDeviceInstalledApp] {
+        showsOtherApps ? model.otherApps : model.apps
+    }
 
     private var unprotectedApps: [IDeviceInstalledApp] {
-        model.apps.filter { !blacklist.contains($0.id) }
+        listedApps.filter { !blacklist.contains($0.id) }
     }
 
     private var visibleApps: [IDeviceInstalledApp] {
@@ -54,6 +60,10 @@ struct InstalledAppsView: View {
                     .nbThemeForeground(.accent)
                 }
                 .disabled(model.isUninstalling)
+                if model.hasLoaded {
+                    Toggle("Show Other Installed Apps", isOn: $showsOtherApps)
+                        .disabled(model.isLoading || model.isUninstalling)
+                }
                 if let error = model.error {
                     Text(error).font(.callout).nbThemeForeground(.danger)
                 }
@@ -75,7 +85,11 @@ struct InstalledAppsView: View {
                 }
             }
             if !visibleApps.isEmpty {
-                NBSection("Installed Apps", secondary: visibleApps.count.description) {
+                NBSection(showsOtherApps ? "Other Installed Apps" : "Installed Apps", secondary: visibleApps.count.description) {
+                    if showsOtherApps {
+                        Text("This list can include App Store apps. Choose the apps you want to remove.")
+                            .font(.callout).nbThemeForeground(.textSecondary)
+                    }
                     ForEach(visibleApps) { app in
                         InstalledAppRow(app: app, restriction: restriction(app), status: model.uninstallStatuses[app.id], isEditing: isEditing,
                             isSelected: selectedIDs.contains(app.id),
@@ -86,9 +100,9 @@ struct InstalledAppsView: View {
                     }
                 }
             } else if model.hasLoaded, !model.isLoading, !model.isUninstalling {
-                NBSection("Installed Apps") {
+                NBSection(showsOtherApps ? "Other Installed Apps" : "Installed Apps") {
                     Text(searchText.isEmpty
-                         ? (model.apps.isEmpty ? "No verified Asign-installed apps are on this device." : "All loaded apps are blacklisted. Manage them in Settings → Blacklisted Apps.")
+                         ? emptyListMessage
                          : "No apps match your search.")
                         .nbThemeForeground(.textSecondary)
                 }
@@ -104,7 +118,7 @@ struct InstalledAppsView: View {
                     if !isEditing { selectedIDs.removeAll() }
                 }
                 .disabled(!model.hasLoaded || model.isLoading || model.isUninstalling)
-                if isEditing {
+                if isEditing, !showsOtherApps {
                     Button {
                         let visible = selectableVisibleIDs
                         if visible.isSubset(of: selectedIDs) { selectedIDs.subtract(visible) }
@@ -138,16 +152,57 @@ struct InstalledAppsView: View {
         } message: { selection in
             Text("This permanently deletes \(selection.apps.count == 1 ? selection.apps[0].name : "the \(selection.apps.count) selected apps") and their data from this device. Files saved in Asign's library are kept.")
         }
+        .sheet(item: $otherRemoval) { selection in
+            NavigationStack {
+                List {
+                    Section {
+                        ForEach(selection.apps) { app in
+                            VStack(alignment: .leading) {
+                                Text(app.name)
+                                Text(app.id).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    } footer: {
+                        Text("Uninstalling permanently deletes these apps and their data from this device.")
+                    }
+                }
+                .navigationTitle("Review Removal")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { otherRemoval = nil }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Uninstall \(selection.apps.count)", role: .destructive) {
+                            if model.uninstall(selection.apps, fromOtherApps: true) {
+                                isEditing = false
+                                selectedIDs.removeAll()
+                            }
+                            otherRemoval = nil
+                        }
+                    }
+                }
+            }
+        }
         .onAppear {
             blacklist.reload()
             selectedIDs.subtract(blacklist.entries.keys)
         }
+        .task { await model.restoreSavedApps() }
         .onChange(of: blacklist.entries) { entries in
             selectedIDs.subtract(entries.keys)
         }
-        .onChange(of: model.apps.map(\.id)) { ids in
+        .onChange(of: showsOtherApps) { _ in
+            selectedIDs.removeAll()
+        }
+        .onChange(of: listedApps.map(\.id)) { ids in
             selectedIDs.formIntersection(ids)
         }
+    }
+
+    private var emptyListMessage: String {
+        if !listedApps.isEmpty { return "All loaded apps are blacklisted. Manage them in Settings → Blacklisted Apps." }
+        return showsOtherApps ? "No other removable apps are on this device." : "No verified Asign-installed apps are on this device."
     }
 
     private var uninstallActivity: String {
@@ -160,8 +215,13 @@ struct InstalledAppsView: View {
         guard !model.isLoading, !model.isUninstalling else { return }
         let eligible = apps.filter { !blacklist.contains($0.id) && restriction($0) == nil }
         guard !eligible.isEmpty else { return }
-        removal = DeviceUninstallSelection(apps: eligible)
-        confirmsRemoval = true
+        let selection = DeviceUninstallSelection(apps: eligible)
+        if showsOtherApps {
+            otherRemoval = selection
+        } else {
+            removal = selection
+            confirmsRemoval = true
+        }
     }
 
     private func refresh() async {

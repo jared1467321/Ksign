@@ -303,6 +303,49 @@ func run(_ batch: IDeviceUninstallBatch, concurrency: Int = 5,
         print("PASS server transfers survive restart and authorize only matching new device copies")
 
         do {
+            let file = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("idle-server-batch.json")
+            let before = IDeviceManagedInstallRegistry(fileURL: file)
+            let started = Date(timeIntervalSince1970: 1_700_000_000)
+            let served = started.addingTimeInterval(4)
+            let reopened = served.addingTimeInterval(12 * 3600)
+
+            func fixture(_ index: Int, version: String? = "1", identity: String? = nil,
+                         previousPath: String? = nil, date: Date? = nil, offeredOnly: Bool = false) throws -> IDeviceInstalledApp {
+                let id = "idle.app\(index)"
+                let observation = IDeviceServerInstallObservation(bundleIdentifier: id,
+                    applicationIdentifier: "TEAM.\(id)", version: version, startedAt: started,
+                    previousRegistrationDate: nil, previousPath: previousPath, wasAbsent: previousPath == nil)
+                try before.recordServerOffer(observation, hostBundleIdentifier: nil)
+                if !offeredOnly { try before.recordServerTransfer(observation, servedAt: served, hostBundleIdentifier: nil) }
+                return IDeviceInstalledApp(bundleIdentifier: id, name: "App \(index)", version: "1",
+                    applicationIdentifier: identity ?? "TEAM.\(id)", installationPath: "/private/var/apps/\(index)",
+                    applicationType: "User", isRemovable: true, registrationDate: date)
+            }
+
+            let expected = try (0..<28).map { try fixture($0) }
+            let otherCopies = try [
+                fixture(28, version: nil),
+                fixture(29, version: "2"),
+                fixture(30, identity: "OTHER.idle.app30"),
+                fixture(31, previousPath: "/var/apps/31"),
+                fixture(32, date: reopened),
+                fixture(33, offeredOnly: true)
+            ]
+            let registry = IDeviceManagedInstallRegistry(fileURL: file)
+            let inventory = try registry.reconcile(expected + otherCopies, observed: registry.snapshot(),
+                hostBundleIdentifier: nil, inventoryStartedAt: reopened)
+            require(Set(inventory.map(\.id)) == Set(expected.map(\.id)),
+                "reopening after 12 hours lost completed transfers or adopted unverified copies")
+            let receipts = try IDeviceManagedInstallRegistry(fileURL: file).snapshot()
+            require(receipts.count == 28, "recovered receipts were not persisted")
+            for app in expected {
+                let request = try IDeviceUninstallRequest(installedApp: app, hostBundleIdentifier: nil, registry: registry)
+                require(try request.validate(app, hostBundleIdentifier: nil), "recovered copy could not be uninstalled")
+            }
+        }
+        print("PASS late refresh recovers a 28-app server batch without registration dates")
+
+        do {
             let file = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("server-batches.json")
             let started = Date(timeIntervalSince1970: 1_700_000_000)
             let nextBatch = started.addingTimeInterval(8 * 24 * 3600)
@@ -522,6 +565,9 @@ func run(_ batch: IDeviceUninstallBatch, concurrency: Int = 5,
             let manager = DeviceInstallationManager.shared
             manager.mode = .builtIn
             let model = InstalledAppsModel()
+            await model.restoreSavedApps()
+            require(Set(model.apps.map(\.id)) == Set(apps.map(\.id)) && !model.hasLoaded,
+                "a relaunched model did not restore its saved rows before connecting")
             model.load()
             try await waitUntil("model failed to load") { !model.isLoading }
             require(model.apps.count == apps.count, "model inventory mismatch")
@@ -561,6 +607,44 @@ func run(_ batch: IDeviceUninstallBatch, concurrency: Int = 5,
                 "the absent record survived on disk")
         }
         print("PASS refresh uses targeted lookup and independent local absence before pruning")
+
+        do {
+            func app(_ id: String, path: String? = "/apps/copy", type: String = "User",
+                     removable: Bool = true) -> IDeviceInstalledApp {
+                IDeviceInstalledApp(bundleIdentifier: id, name: id, version: "1", applicationIdentifier: nil,
+                    installationPath: path, applicationType: type, isRemovable: removable)
+            }
+            let removable = [app("other.one"), app("other.two")]
+            let replaced = app("other.replaced")
+            let blacklisted = app("other.blacklisted")
+            let known = removable + [replaced, blacklisted]
+            device.reset(known + [app("other.system", type: "System"), app("other.restricted", removable: false),
+                app("other.unknown", path: nil)])
+
+            let file = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("shared-receipts.json")
+            let saved = try Data(contentsOf: file)
+            defer { try? saved.write(to: file, options: .atomic) }
+            let corrupt = Data("unreadable registry".utf8)
+            try corrupt.write(to: file, options: .atomic)
+            let model = InstalledAppsModel()
+            model.load()
+            try await waitUntil("other apps did not load independently of the registry") { !model.isLoading }
+            require(model.hasLoaded && model.error != nil && Set(model.otherApps.map(\.id)) == Set(known.map(\.id)),
+                "receipt failure blocked device inventory or included ineligible apps")
+
+            UninstallBlacklist.shared.add(blacklisted)
+            defer { UninstallBlacklist.shared.remove(blacklisted.id) }
+            device.read { $0.apps[replaced.id] = app(replaced.id, path: "/different/copy") }
+            device.releaseAll()
+            require(model.uninstall(model.otherApps, fromOtherApps: true), "reviewed batch could not start without receipts")
+            try await waitUntil("receipt-independent batch did not finish") { !model.isUninstalling }
+            require(device.read { Set($0.commands.map(\.id)) } == Set(removable.map(\.id)),
+                "manual batch sent a command for a replacement or blacklisted app")
+            require(Set(model.otherApps.map(\.id)) == [replaced.id, blacklisted.id],
+                "manual batch did not update the other installed apps")
+            require(try Data(contentsOf: file) == corrupt, "manual batch overwrote the receipt file")
+        }
+        print("PASS explicit batch removal for apps without receipts and recovery from corrupt storage")
     }
 }
 '''

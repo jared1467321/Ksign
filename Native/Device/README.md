@@ -6,8 +6,9 @@ Manual Setup paths remain available in Installation settings.
 
 ## Build
 
-Use **Actions → Manual Build (cached) → Run workflow** on the
-`Installation-improvements` branch. The artifact contains `Asign.ipa`.
+Use **Actions → Manual Build (cached) → Run workflow** with the
+`Native-install` branch selected. Choose `AppAssassin.signer.ipa` or
+`com.moe.kanan` in the **Bundle ID** dropdown. The artifact contains `Asign.ipa`.
 
 For a local Mac build, install Rust 1.99.0 with rustup, initialize the submodules,
 and run `make`. The native build downloads the exact source revision and verifies
@@ -161,12 +162,13 @@ source trees from the chunk-size experiment.
   Signed Apps; the original bottom tabs, including App Store, remain available.
   Choose **Load Installed Apps** or
   **Refresh** to query iOS over the selected iDevice connection (Built-in or
-  Manual). The list uses Asign's persistent install receipts even if the IPA
-  or library record is gone. Uninstall is available for verified installed copies.
-  iOS's inventory does not identify the original installer, so existing apps
-  cannot be adopted from the inventory, signing history, or saved library files.
-  Apps installed before this tracking was added must be installed through Asign
-  again to enter the list.
+  Manual). Saved receipts appear when opening Installed Apps, even after a
+  relaunch or after removing the IPA or library record. Load Apps verifies the
+  current device copies and enables uninstall.
+  Use **Show Other Installed Apps** to find removable iOS user apps without
+  a verified receipt. Choose them individually in **Edit**, then review
+  the names and bundle IDs before confirming a batch. Asign rechecks each
+  selected copy with iOS immediately before removal.
   After loading/refreshing, Asign shows the existing **Reconnect VPN** banner
   with its reconnect and dismiss buttons, as after background installs/setup.
   Loading the list does not open Shortcuts or a share sheet automatically.
@@ -197,8 +199,10 @@ source trees from the chunk-size experiment.
   is unavailable). Server installs save an offer before sending IPA bytes and
   save completed transfer evidence before closing the response. To create a
   receipt, a refresh must verify a new device copy against that evidence and the
-  IPA's signing identity. Receipts live in Application Support separately from
-  the library. Each writer locks the registry, reads the latest file and replaces
+  IPA's signing identity. If iOS provides no registration date, refresh can
+  use the new installation path and the exact signed IPA version to verify a
+  transfer after the app has been closed for hours. Receipts live in Application
+  Support separately from the library. Each writer locks the registry, reads the latest file and replaces
   it atomically. Existing entries with inconclusive device metadata stay visible
   with removal disabled. When inventory omits an entry, refresh requires both a
   targeted device lookup and a local iOS check to confirm absence before clearing it.

@@ -1,7 +1,13 @@
 #include "PlatformCompatibility.h"
 #include <stdio.h>
+#include <string.h>
 
 typedef struct { size_t offset, size; } Slice;
+
+enum {
+    ARM64_CPU_TYPE = 0x0100000c,
+    IOS_26_5_SDK = 0x001a0500
+};
 
 static uint32_t read32(const uint8_t *p, int big) {
     uint32_t value = 0;
@@ -38,6 +44,121 @@ static int fail(char *error, size_t size, const char *message) {
     return -1;
 }
 
+static int hasOveralignedCommonSection(const uint8_t *segment, uint32_t length, int big) {
+    static const char data[16] = "__DATA";
+    static const char common[16] = "__common";
+    const uint32_t segmentSize = 72, sectionSize = 80;
+    if (length < segmentSize || memcmp(segment + 8, data, sizeof(data)) != 0) return 0;
+    uint32_t count = read32(segment + 64, big);
+    if (count > (length - segmentSize) / sectionSize) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *section = segment + segmentSize + i * sectionSize;
+        if (memcmp(section, common, sizeof(common)) == 0 &&
+            memcmp(section + 16, data, sizeof(data)) == 0 &&
+            (read32(section + 64, big) & 0xff) == 1 && // S_ZEROFILL
+            read32(section + 48, big) == 0 && read32(section + 52, big) == 15 &&
+            (read64(section + 32, big) & 0x7fff) == 0 && read64(section + 40, big) != 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void remapSwiftUIControlSize(uint8_t *fixups, size_t size, uint32_t swiftUIOrdinal) {
+    #define TVOS_CONTROL_SIZE "_$s7SwiftUI17EnvironmentValuesVAAE11controlSizeAA07ControlF0"
+    #define IOS_CONTROL_SIZE "_$s7SwiftUI17EnvironmentValuesV11controlSizeAA07ControlF0"
+    static const struct { const char *from, *to; } names[] = {
+        {TVOS_CONTROL_SIZE "Ovg", IOS_CONTROL_SIZE "Ovg"},
+        {TVOS_CONTROL_SIZE "OvpMV", IOS_CONTROL_SIZE "OvpMV"},
+        {TVOS_CONTROL_SIZE "Ovs", IOS_CONTROL_SIZE "Ovs"}
+    };
+    #undef TVOS_CONTROL_SIZE
+    #undef IOS_CONTROL_SIZE
+    const size_t nameCount = sizeof(names) / sizeof(names[0]);
+    if (size < 28 || read32(fixups, 0) != 0 || read32(fixups + 24, 0) != 0) return;
+    uint32_t importOffset = read32(fixups + 8, 0), symbolOffset = read32(fixups + 12, 0);
+    uint32_t count = read32(fixups + 16, 0), format = read32(fixups + 20, 0);
+    if (format < 1 || format > 3 || importOffset < 28 || symbolOffset < importOffset || symbolOffset > size)
+        return;
+    size_t stride = 4u << (format - 1);
+    int wide = format == 3; // DYLD_CHAINED_IMPORT_ADDEND64
+    if (count > (symbolOffset - importOffset) / stride || swiftUIOrdinal > (wide ? 0xfff0 : 0xf0))
+        return;
+
+    uint8_t *pool = fixups + symbolOffset;
+    size_t poolSize = size - symbolOffset;
+    uint32_t offsets[] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *entry = fixups + importOffset + i * stride;
+        uint32_t nameOffset = wide ? read32(entry + 4, 0) : read32(entry, 0) >> 9;
+        uint32_t ordinal = read32(entry, 0) & (wide ? 0xffff : 0xff);
+        if (nameOffset >= poolSize) return;
+        if (ordinal != swiftUIOrdinal || (nameOffset > 0 && pool[nameOffset - 1] != 0)) continue;
+        for (size_t j = 0; j < nameCount; ++j) {
+            size_t length = strlen(names[j].from) + 1;
+            if (length > poolSize - nameOffset || memcmp(pool + nameOffset, names[j].from, length) != 0)
+                continue;
+            if (offsets[j] != UINT32_MAX && offsets[j] != nameOffset) return;
+            offsets[j] = nameOffset;
+        }
+    }
+
+    // The symbol pool may share suffixes or references across ordinals.
+    // Preserve any string with a conflicting reference and skip the remap.
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *entry = fixups + importOffset + i * stride;
+        uint32_t nameOffset = wide ? read32(entry + 4, 0) : read32(entry, 0) >> 9;
+        uint32_t ordinal = read32(entry, 0) & (wide ? 0xffff : 0xff);
+        for (size_t j = 0; j < nameCount; ++j) {
+            if (offsets[j] == UINT32_MAX || nameOffset < offsets[j]) continue;
+            if (nameOffset == offsets[j] && ordinal != swiftUIOrdinal) return;
+            if (nameOffset > offsets[j] && nameOffset - offsets[j] <= strlen(names[j].from)) return;
+        }
+    }
+    for (size_t j = 0; j < nameCount; ++j) {
+        if (offsets[j] == UINT32_MAX) continue;
+        size_t length = strlen(names[j].to);
+        memcpy(pool + offsets[j], names[j].to, length);
+        memset(pool + offsets[j] + length, 0, strlen(names[j].from) - length);
+    }
+}
+
+static void remapTVOSSwiftUIImports(uint8_t *bytes, size_t size, size_t commandsEnd) {
+    static const char swiftUIPath[] = "/System/Library/Frameworks/SwiftUI.framework/SwiftUI";
+    static const char linkEditName[16] = "__LINKEDIT";
+    uint32_t ordinal = 0, swiftUIOrdinal = 0;
+    const uint8_t *fixups = NULL, *linkEdit = NULL;
+    for (size_t cursor = 32; cursor < commandsEnd;) {
+        const uint8_t *command = bytes + cursor;
+        uint32_t kind = read32(command, 0), length = read32(command + 4, 0);
+        if (kind == 0xc || kind == 0x80000018 || kind == 0x8000001f || kind == 0x80000023) {
+            ++ordinal;
+            if (length < 24) return;
+            uint32_t nameOffset = read32(command + 8, 0);
+            if (nameOffset < 24 || nameOffset >= length) return;
+            if (sizeof(swiftUIPath) <= length - nameOffset &&
+                memcmp(command + nameOffset, swiftUIPath, sizeof(swiftUIPath)) == 0) {
+                if (swiftUIOrdinal) return;
+                swiftUIOrdinal = ordinal;
+            }
+        } else if (kind == 0x80000034) { // LC_DYLD_CHAINED_FIXUPS
+            if (fixups || length != 16) return;
+            fixups = command;
+        } else if (kind == 0x19 && length >= 72 && memcmp(command + 8, linkEditName, sizeof(linkEditName)) == 0) {
+            if (linkEdit) return;
+            linkEdit = command;
+        }
+        cursor += length;
+    }
+    if (!swiftUIOrdinal || !fixups || !linkEdit) return;
+    uint64_t linkEditOffset = read64(linkEdit + 40, 0), linkEditSize = read64(linkEdit + 48, 0);
+    uint32_t offset = read32(fixups + 8, 0), length = read32(fixups + 12, 0);
+    if (linkEditOffset < commandsEnd || linkEditOffset > size || linkEditSize > size - linkEditOffset ||
+        offset < linkEditOffset || offset - linkEditOffset > linkEditSize ||
+        length > linkEditSize - (offset - linkEditOffset))
+        return;
+    remapSwiftUIControlSize(bytes + offset, length, swiftUIOrdinal);
+}
+
 static int patchSlice(uint8_t *bytes, size_t size, uint32_t minimumOS, uint32_t sdk,
                       int apply, char *error, size_t errorSize) {
     if (size < 28) return fail(error, errorSize, "Truncated Mach-O header.");
@@ -55,6 +176,12 @@ static int patchSlice(uint8_t *bytes, size_t size, uint32_t minimumOS, uint32_t 
     size_t cursor = headerSize, end = headerSize + commandBytes;
     unsigned platforms = 0;
     int changed = 0;
+    int wasTVOS = 0;
+    uint8_t *convertedSDKField = NULL;
+    uint32_t convertedSDK = sdk;
+    int checkFrameworkAlignment = apply && wide && read32(bytes + 4, big) == ARM64_CPU_TYPE &&
+        read32(bytes + 12, big) == 6 && // MH_DYLIB
+        (sdk >> 16) == 27 && minimumOS <= IOS_26_5_SDK;
     for (uint32_t i = 0; i < count; ++i) {
         if (end - cursor < 8) return fail(error, errorSize, "Truncated Mach-O load command.");
         uint8_t *command = bytes + cursor;
@@ -73,10 +200,11 @@ static int patchSlice(uint8_t *bytes, size_t size, uint32_t minimumOS, uint32_t 
                 return fail(error, errorSize, "Unsupported Mach-O platform identifier.");
             if (platform != 2) {
                 changed = 1;
+                wasTVOS = platform == 3;
                 if (apply) {
                     write32(command + 8, 2, big); // PLATFORM_IOS
                     write32(command + 12, minimumOS, big);
-                    write32(command + 16, sdk, big);
+                    convertedSDKField = command + 16;
                 }
             } else if (read32(command + 12, big) > minimumOS) {
                 // A foreign app may embed an iOS framework with a higher floor.
@@ -90,10 +218,11 @@ static int patchSlice(uint8_t *bytes, size_t size, uint32_t minimumOS, uint32_t 
             ++platforms;
             if (kind != 0x25) {
                 changed = 1;
+                wasTVOS = kind == 0x2f;
                 if (apply) {
                     write32(command, 0x25, big); // LC_VERSION_MIN_IPHONEOS
                     write32(command + 8, minimumOS, big);
-                    write32(command + 12, sdk, big);
+                    convertedSDKField = command + 12;
                 }
             } else if (read32(command + 8, big) > minimumOS) {
                 changed = 1;
@@ -104,11 +233,19 @@ static int patchSlice(uint8_t *bytes, size_t size, uint32_t minimumOS, uint32_t 
                 return fail(error, errorSize, "Invalid Mach-O encryption command.");
             if (read32(command + 16, big) != 0)
                 return fail(error, errorSize, "Encrypted executables cannot be converted by a platform metadata shim.");
+        } else if (kind == 0x19 && checkFrameworkAlignment && convertedSDK == sdk &&
+                   hasOveralignedCommonSection(command, length, big)) {
+            // iOS 27 rejects this legacy section when the converted image claims
+            // SDK 27. Keep the layout intact and use the validated SDK 26.5 stamp.
+            convertedSDK = IOS_26_5_SDK;
         }
         cursor += length;
     }
     if (cursor != end || platforms > 1)
         return fail(error, errorSize, "Ambiguous Mach-O platform or load command table.");
+    if (convertedSDKField) write32(convertedSDKField, convertedSDK, big);
+    if (apply && wasTVOS && wide && !big && read32(bytes + 4, 0) == ARM64_CPU_TYPE)
+        remapTVOSSwiftUIImports(bytes, size, end);
     return changed;
 }
 

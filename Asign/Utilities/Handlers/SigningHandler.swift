@@ -265,6 +265,7 @@ final class SigningHandler: NSObject {
             do {
                 let patchPolicy = try IPAPatcher.apply(to: movedAppPath, originalRootIdentifier: originalBundleIdentifier,
                     originalSnapshots: compatibilitySnapshots,
+                    deviceOSVersion: ProcessInfo.processInfo.operatingSystemVersion,
                     didRemoveLibrary: { self._archiveExplicitDeletedPaths.insert($0) })
                 // Retain the pre-tweak snapshot when both captures succeeded.
                 cloudEntitlementPolicy.merge(patchPolicy) { original, _ in original }

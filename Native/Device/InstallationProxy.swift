@@ -284,7 +284,8 @@ public final class InstallationProxy: Identifiable, ObservableObject {
                         onEvent(.started(app.id))
                         do {
                             try checkCancellation()
-                            let request = try IDeviceUninstallRequest(installedApp: app, registry: batch.registry)
+                            let request = try IDeviceUninstallRequest(installedApp: app, registry: batch.registry,
+                                                                      requiresReceipt: batch.requiresReceipt)
                             let removed = try uninstall(request, client: client, localPresence: localPresence) {
                                 try checkRemovalAllowed(app.id)
                             }

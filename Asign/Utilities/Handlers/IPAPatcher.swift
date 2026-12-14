@@ -172,6 +172,7 @@ enum IPAPatcher {
                       library: URL? = Bundle.main.url(forResource: "asignpatch.dylib", withExtension: "bin"),
                       originalRootIdentifier: String? = nil,
                       originalSnapshots: [String: OriginalCloudEntitlements.Snapshot]? = nil,
+                      deviceOSVersion: OperatingSystemVersion? = nil,
                       didRemoveLibrary: ((String) -> Void)? = nil,
                       replace: ((URL, URL) throws -> Void)? = nil) throws -> [String: [String]] {
         let manager = FileManager.default
@@ -240,7 +241,7 @@ enum IPAPatcher {
             }
         }
 
-        var identityPlists: [(URL, Data)] = []
+        var updatedPlists: [(URL, Data)] = []
         var cloudPolicy: [String: [String]] = [:]
         for target in targets {
             try requireInside(target.infoPlist.resolvingSymlinksInPath(), root: root)
@@ -259,6 +260,11 @@ enum IPAPatcher {
                   !identifier.isEmpty else { throw Failure(detail: "Cannot determine the original bundle identifier.") }
             let relative = String(target.executable.path.dropFirst(root.path.count + 1))
             var metadataChanged = info[originalIdentifierKey] as? String != identifier
+            if let deviceOSVersion,
+               let minimum = loweredMinimumOSVersion(info["MinimumOSVersion"], for: deviceOSVersion) {
+                info["MinimumOSVersion"] = minimum
+                metadataChanged = true
+            }
             if info[preserveLegacyGroupDirectories] == nil {
                 // Older patch inputs used blanket group redirection. Record
                 // that evidence before adding the new capability snapshots.
@@ -296,11 +302,11 @@ enum IPAPatcher {
                 cloudPolicy[relative] = keys
             }
             if metadataChanged {
-                identityPlists.append((target.infoPlist,
+                updatedPlists.append((target.infoPlist,
                     try PropertyListSerialization.data(fromPropertyList: info, format: format, options: 0)))
             }
         }
-        guard !injections.isEmpty || !libraryCopies.isEmpty || !identityPlists.isEmpty || !obsolete.isEmpty else { return cloudPolicy }
+        guard !injections.isEmpty || !libraryCopies.isEmpty || !updatedPlists.isEmpty || !obsolete.isEmpty else { return cloudPolicy }
         let scratch = root.deletingLastPathComponent().appendingPathComponent(".IPAPatch_" + UUID().uuidString)
         try manager.createDirectory(at: scratch, withIntermediateDirectories: false)
         defer { try? manager.removeItem(at: scratch) }
@@ -357,7 +363,7 @@ enum IPAPatcher {
         for patch in libraryCopies {
             if let source = patch.source { try stage(source, destination: patch.destination, permissions: 0o755) }
         }
-        for (plist, data) in identityPlists {
+        for (plist, data) in updatedPlists {
             try stage(plist, destination: plist) { try data.write(to: $0) }
         }
 
@@ -397,6 +403,21 @@ enum IPAPatcher {
         }
         for url in obsolete { didRemoveLibrary?(String(url.path.dropFirst(root.path.count + 1))) }
         return cloudPolicy
+    }
+
+    private static func loweredMinimumOSVersion(_ value: Any?, for system: OperatingSystemVersion) -> String? {
+        guard let value = value as? String else { return nil }
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count) else { return nil }
+        let numbers = parts.compactMap { part -> Int? in
+            guard !part.isEmpty, part.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            return Int(part)
+        }
+        guard numbers.count == parts.count, numbers[0] > 0 else { return nil }
+        let minimum = (numbers[0], numbers.count > 1 ? numbers[1] : 0, numbers.count > 2 ? numbers[2] : 0)
+        guard minimum > (system.majorVersion, system.minorVersion, system.patchVersion) else { return nil }
+        let version = "\(system.majorVersion).\(system.minorVersion)"
+        return system.patchVersion == 0 ? version : "\(version).\(system.patchVersion)"
     }
 
     private static func requireInside(_ url: URL, root: URL) throws {

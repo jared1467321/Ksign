@@ -7,6 +7,7 @@ import UIKit
 @MainActor
 final class InstalledAppsModel: ObservableObject {
     @Published private(set) var apps: [IDeviceInstalledApp] = []
+    @Published private(set) var otherApps: [IDeviceInstalledApp] = []
     @Published private(set) var isLoading = false
     @Published private(set) var hasLoaded = false
     @Published private(set) var error: String?
@@ -23,6 +24,24 @@ final class InstalledAppsModel: ObservableObject {
     private var uninstallActiveIDs: Set<String> = []
     private var uninstallFinishedIDs: Set<String> = []
     private var uninstallRemovedCount = 0
+
+    func restoreSavedApps() async {
+        guard !hasLoaded, !isLoading, !isUninstalling else { return }
+        do {
+            let saved = try await Task.detached(priority: .utility) {
+                try IDeviceManagedInstallRegistry.shared.snapshot()
+            }.value
+            guard !Task.isCancelled, !hasLoaded, !isLoading, !isUninstalling else { return }
+            restoreSavedApps(from: saved)
+        } catch {
+            guard !Task.isCancelled, !hasLoaded, !isLoading, !isUninstalling else { return }
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func restoreSavedApps(from records: [IDeviceManagedInstall]) {
+        apps = records.map(\.unverifiedApp).sorted(by: IDeviceInstalledApp.newestFirst)
+    }
 
     func load() {
         guard !isLoading, !isUninstalling else { return }
@@ -47,31 +66,48 @@ final class InstalledAppsModel: ObservableObject {
             }
             do {
                 let registry = IDeviceManagedInstallRegistry.shared
-                let snapshot = try await Task.detached(priority: .utility) {
-                    try registry.inventorySnapshot()
+                let saved = await Task.detached(priority: .utility) {
+                    Result { try registry.inventorySnapshot() }
                 }.value
+                let snapshot = try? saved.get()
                 try Task.checkCancellation()
-                if !hasLoaded {
-                    apps = snapshot.records.map(\.unverifiedApp).sorted(by: IDeviceInstalledApp.newestFirst)
+                if !hasLoaded, let snapshot {
+                    restoreSavedApps(from: snapshot.records)
                 }
                 let inventoryStartedAt = Date()
-                let inventory = try await manager.installedApps(checkingMissing: snapshot.bundleIdentifiers)
+                let inventory = try await manager.installedApps(checkingMissing: snapshot?.bundleIdentifiers ?? [])
                 try Task.checkCancellation()
-                let dated = try await Task.detached(priority: .userInitiated) {
+                let loaded = await Task.detached(priority: .userInitiated) {
                     let dated = inventory.apps.map { app in
                         var app = app
                         app.registrationDate = IDeviceInstalledAppDates.registrationDate(for: app.id) ?? app.registrationDate
                         return app
-                    }
+                    }.sorted(by: IDeviceInstalledApp.newestFirst)
                     let verifiedAbsent = Set(inventory.missing.filter {
                         UIApplication.installedAppPresence($0) == false
                     })
-                    return try registry.reconcile(dated, observed: snapshot.records,
-                        verifiedAbsent: verifiedAbsent,
-                        hostBundleIdentifier: Bundle.main.bundleIdentifier, inventoryStartedAt: inventoryStartedAt).sorted(by: IDeviceInstalledApp.newestFirst)
+                    let tracked = saved.flatMap { snapshot in
+                        Result {
+                            try registry.reconcile(dated, observed: snapshot.records, verifiedAbsent: verifiedAbsent,
+                                hostBundleIdentifier: Bundle.main.bundleIdentifier, inventoryStartedAt: inventoryStartedAt)
+                                .sorted(by: IDeviceInstalledApp.newestFirst)
+                        }
+                    }
+                    return (apps: dated, tracked: tracked)
                 }.value
                 try Task.checkCancellation()
-                apps = dated
+                var verifiedIDs = Set<String>()
+                switch loaded.tracked {
+                case .success(let tracked):
+                    apps = tracked
+                    verifiedIDs = Set(tracked.filter { $0.trackingRestriction == nil }.map(\.id))
+                case .failure(let error):
+                    self.error = error.localizedDescription
+                }
+                otherApps = loaded.apps.filter {
+                    !verifiedIDs.contains($0.id) && $0.hasCopyIdentifier &&
+                        $0.removalRestriction(hostBundleIdentifier: Bundle.main.bundleIdentifier) == nil
+                }
                 uninstallStatuses = [:]
                 uninstallSummary = nil
                 hasLoaded = true
@@ -87,7 +123,7 @@ final class InstalledAppsModel: ObservableObject {
     func cancelLoading() { loadTask?.cancel() }
 
     @discardableResult
-    func uninstall(_ apps: [IDeviceInstalledApp]) -> Bool {
+    func uninstall(_ apps: [IDeviceInstalledApp], fromOtherApps: Bool = false) -> Bool {
         guard !isLoading, !isUninstalling else { return false }
         guard !InstallSession.shared.hasWorkInProgress, InstallSession.shared.waitingCount == 0 else {
             error = "Finish or cancel the installation queue before uninstalling apps."
@@ -96,7 +132,7 @@ final class InstalledAppsModel: ObservableObject {
         let blacklist = UninstallBlacklist.shared
         blacklist.reload()
         let eligible = DeviceUninstallSelection(apps: apps.filter {
-            !blacklist.contains($0.id) &&
+            !blacklist.contains($0.id) && (!fromOtherApps || $0.hasCopyIdentifier) &&
                 $0.removalRestriction(hostBundleIdentifier: Bundle.main.bundleIdentifier) == nil
         }).apps
         guard !eligible.isEmpty else { return false }
@@ -113,7 +149,7 @@ final class InstalledAppsModel: ObservableObject {
         uninstallStatuses = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, "Waiting to uninstall…") })
         uninstallSummary = nil
         error = nil
-        let batch = IDeviceUninstallBatch(apps: eligible)
+        let batch = IDeviceUninstallBatch(apps: eligible, requiresReceipt: !fromOtherApps)
         uninstallBatch = batch
 
         // The library owns this model, so a tab change never detaches the batch
@@ -182,8 +218,12 @@ final class InstalledAppsModel: ObservableObject {
             uninstallCompleted = uninstallFinishedIDs.count
         }
         uninstallActiveCount = uninstallActiveIDs.count
-        uninstallCurrentAppName = uninstallActiveIDs.count == 1
-            ? apps.first(where: { uninstallActiveIDs.contains($0.id) })?.name : nil
+        if uninstallActiveIDs.count == 1, let id = uninstallActiveIDs.first {
+            uninstallCurrentAppName = apps.first(where: { $0.id == id })?.name ??
+                otherApps.first(where: { $0.id == id })?.name
+        } else {
+            uninstallCurrentAppName = nil
+        }
         let detail = uninstallActiveCount == 1
             ? "Uninstalling \(uninstallCurrentAppName ?? "app")" : "Uninstalling \(uninstallActiveCount) apps"
         BackgroundTaskManager.shared.report(.uninstalling, completed: uninstallCompleted, total: uninstallTotal,
@@ -192,5 +232,6 @@ final class InstalledAppsModel: ObservableObject {
 
     private func remove(_ bundleIdentifier: String) {
         apps.removeAll { $0.id == bundleIdentifier }
+        otherApps.removeAll { $0.id == bundleIdentifier }
     }
 }

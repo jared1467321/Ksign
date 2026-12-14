@@ -12,6 +12,7 @@ public struct IDeviceInstalledApp: Decodable, Identifiable, Sendable {
     public var registrationDate: Date?
     public internal(set) var trackingRestriction: String? = nil
     public var id: String { bundleIdentifier }
+    public var hasCopyIdentifier: Bool { canonicalPath != nil || registrationDate != nil }
 
     private enum CodingKeys: String, CodingKey {
         case bundleIdentifier, name, version, applicationIdentifier, installationPath, applicationType, isRemovable, registrationDate
@@ -42,5 +43,20 @@ public struct IDeviceInstalledApp: Decodable, Identifiable, Sendable {
             return "The installed app's bundle identifier is invalid. Refresh the installed-app list."
         }
         return trackingRestriction
+    }
+
+    func matchesReviewedCopy(_ app: Self) -> Bool {
+        guard hasCopyIdentifier, id == app.id, applicationIdentifier == app.applicationIdentifier,
+              version == app.version else { return false }
+        return (canonicalPath == nil || canonicalPath == app.canonicalPath) &&
+            (registrationDate == nil || registrationDate == app.registrationDate)
+    }
+
+    private var canonicalPath: String? {
+        installationPath.flatMap { $0.isEmpty ? nil : Self.canonical($0) }
+    }
+
+    static func canonical(_ path: String) -> String {
+        path.hasPrefix("/private/var/") ? String(path.dropFirst("/private".count)) : path
     }
 }
