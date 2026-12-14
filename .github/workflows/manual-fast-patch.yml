@@ -7,6 +7,14 @@ name: Manual Build (cached)
 on:
   workflow_dispatch:
     inputs:
+      bundle_id:
+        description: "Bundle ID for this build"
+        type: choice
+        required: true
+        default: AppAssassin.signer.ipa
+        options:
+          - AppAssassin.signer.ipa
+          - com.moe.kanan
       note:
         description: "Optional note for this build (shows up in the run title)"
         required: false
@@ -33,6 +41,8 @@ jobs:
   build:
     name: Build IPA
     runs-on: macos-26
+    env:
+      ASIGN_BUILD_BUNDLE_ID: ${{ inputs.bundle_id == 'com.moe.kanan' && 'com.moe.kanan' || 'AppAssassin.signer.ipa' }}
 
     steps:
       - name: Checkout Code
@@ -63,9 +73,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: DerivedData
-          key: deriveddata-${{ runner.os }}-${{ github.sha }}
+          key: deriveddata-${{ runner.os }}-${{ env.ASIGN_BUILD_BUNDLE_ID }}-${{ github.sha }}
           restore-keys: |
-            deriveddata-${{ runner.os }}-
+            deriveddata-${{ runner.os }}-${{ env.ASIGN_BUILD_BUNDLE_ID }}-
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -108,7 +118,7 @@ jobs:
           ASIGN_PATCH_DISABLED_HOOKS: ${{ inputs.patch_disabled_hooks }}
           ASIGN_PATCH_DEFER_IMAGE_CALLBACKS: ${{ inputs.patch_defer_image_callbacks && '1' || '0' }}
         run: |
-          DERIVED_DATA="$PWD/DerivedData" make
+          DERIVED_DATA="$PWD/DerivedData" make "BUNDLE_ID=$ASIGN_BUILD_BUNDLE_ID"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
