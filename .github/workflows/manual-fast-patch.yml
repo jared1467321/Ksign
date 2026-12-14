@@ -7,6 +7,14 @@ name: Manual Build (cached)
 on:
   workflow_dispatch:
     inputs:
+      bundle_id:
+        description: "Bundle ID for this build"
+        type: choice
+        required: true
+        default: AppAssassin.signer.ipa
+        options:
+          - AppAssassin.signer.ipa
+          - com.moe.kanan
       note:
         description: "Optional note for this build (shows up in the run title)"
         required: false
@@ -23,6 +31,8 @@ jobs:
   build:
     name: Build IPA
     runs-on: macos-26
+    env:
+      ASIGN_BUILD_BUNDLE_ID: ${{ inputs.bundle_id == 'com.moe.kanan' && 'com.moe.kanan' || 'AppAssassin.signer.ipa' }}
 
     steps:
       - name: Checkout Code
@@ -53,9 +63,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: DerivedData
-          key: deriveddata-${{ runner.os }}-${{ github.sha }}
+          key: deriveddata-ksign-${{ runner.os }}-${{ env.ASIGN_BUILD_BUNDLE_ID }}-${{ github.sha }}
           restore-keys: |
-            deriveddata-${{ runner.os }}-
+            deriveddata-ksign-${{ runner.os }}-${{ env.ASIGN_BUILD_BUNDLE_ID }}-
 
       # IDeviceKit is a submodule consumed as a local Swift package, so its
       # sources can't be committed from this repo — they're patched here on
@@ -67,7 +77,7 @@ jobs:
 
       - name: Build
         run: |
-          DERIVED_DATA="$PWD/DerivedData" make
+          DERIVED_DATA="$PWD/DerivedData" make "BUNDLE_ID=$ASIGN_BUILD_BUNDLE_ID"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4

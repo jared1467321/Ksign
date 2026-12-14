@@ -1,7 +1,8 @@
 NAME := Ksign
 PLATFORM := iphoneos
 SCHEMES := Ksign
-TMP := $(TMPDIR)/$(NAME)
+BUNDLE_ID ?= AppAssassin.signer.ipa
+TMP = $(if $(DERIVED_DATA),$(DERIVED_DATA),$(TMPDIR)/$(NAME))
 STAGE := $(TMP)/stage
 APP := $(TMP)/Build/Products/Release-$(PLATFORM)
 
@@ -31,8 +32,9 @@ $(SCHEMES): deps
 	    -configuration Release \
 	    -arch arm64 \
 	    -sdk $(PLATFORM) \
-	    -derivedDataPath $(TMP) \
+	    -derivedDataPath "$(TMP)" \
 	    -skipPackagePluginValidation \
+	    "ASIGN_BASE_BUNDLE_ID=$(BUNDLE_ID)" \
 	    CODE_SIGNING_ALLOWED=NO \
 	    ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=NO
 
